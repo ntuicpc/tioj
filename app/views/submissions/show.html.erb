@@ -34,9 +34,9 @@
 <%= link_to 'Back to Submissions List', contest_adaptive_polymorphic_path([:submissions]), class: 'btn btn-default btn-xs' %>
 <% if Rails.configuration.x.settings.dig(:old_submission_views) && @submission.old_submission && @layout != :single_contest %>
   <% if @show_old %>
-    <%= link_to 'View New Results', submission_path(@submission), class: 'btn btn-default btn-xs' %>
+    <%= link_to 'View New Results', contest_adaptive_polymorphic_path([@submission]), class: 'btn btn-default btn-xs' %>
   <% else %>
-    <%= link_to 'View Old Results', old_submission_path(@submission), class: 'btn btn-default btn-xs' %>
+    <%= link_to 'View Old Results', contest_adaptive_polymorphic_path([@submission]) + '/old', class: 'btn btn-default btn-xs' %>
   <% end %>
 <% end %>
 <% if effective_admin? && !@show_old %>
@@ -214,7 +214,7 @@
                   <i class="indicator glyphicon glyphicon-chevron-down<% unless task&.message_type and (effective_admin? or current_user&.id == @submission.user_id) %> no-display<% end %>"></i>
                 </td>
               <% end %> <%# tr %>
-              <tr id="td-message-row-<%= i %>" class="collapse collapse-no-anim<% unless task&.message_type and (effective_admin? or current_user&.id == @submission.user_id) %> no-display<% end %>" id="<%= collapse_id %>">
+              <tr id="<%= collapse_id %>" class="collapse collapse-no-anim<% unless task&.message_type and (effective_admin? or current_user&.id == @submission.user_id) %> no-display<% end %>">
                 <td id="td-message-<%= i %>" colspan="<%= @has_vss ? 8 : 7 %>">
                   <% if task&.message_type and (effective_admin? or current_user&.id == @submission.user_id) %>
                     <% if task.message_type == "html" %>

@@ -14,7 +14,6 @@ class SubmissionsControllerTest < ActionDispatch::IntegrationTest
     @user_two = users(:userTwo)
     @user_three = users(:userThree)
     @team_one = teams(:one) # Team with userOne and userTwo
-    @problem_one = problems(:one)
 
     @team_submission_one = submissions(:team_submission_one)
     @team_submission_two = submissions(:team_submission_two)
@@ -152,30 +151,128 @@ class SubmissionsControllerTest < ActionDispatch::IntegrationTest
 
   test "team submission cooldown" do
     sign_in @user_one
-    post contest_problem_submissions_url(@contest_four, @problem_one), params: { submission: {
-      compiler_id: compilers(:c99).id,
-      code_content_attributes: { code: "somecode" }
-    } }
-    assert_response :redirect
+    assert_submission_cd(@problem, @contest_four, accepted: true)
     sign_out :user
 
     sign_in @user_two
-    post contest_problem_submissions_url(@contest_four, @problem_one), params: { submission: {
-      compiler_id: compilers(:c99).id,
-      code_content_attributes: { code: "somecode" }
-    } }
+    assert_submission_cd(@problem, @contest_four, accepted: false)
     assert_redirected_to submissions_path
-    assert_equal "CD time 60 seconds.", flash[:alert]
 
-    # Travel to the future
-    travel 61.seconds
+    travel @contest_four.cd_time + 1
 
-    assert_difference(["Submission.count", "SubmissionSubtaskResult.count", "CodeContent.count"]) do
-      post contest_problem_submissions_url(@contest_four, @problem_one), params: { submission: {
-        compiler_id: compilers(:c99).id,
-        code_content_attributes: { code: "somecode" }
-      } }
+    assert_difference(["SubmissionSubtaskResult.count", "CodeContent.count"]) do
+      assert_submission_cd(@problem, @contest_four, accepted: true)
     end
-    assert_response :redirect
+  end
+
+  test "team cooldown follows contest registrations, not current team membership" do
+    TeamUserJoint.where(team: @team_one, user: @user_two).delete_all
+    TeamUserJoint.new(team: @team_one, user: @user_three).save!(validate: false)
+    ContestRegistration.create!(contest: @contest_four, user: @user_three, approved: true)
+
+    sign_in @user_one
+    assert_submission_cd(@problem, @contest_four, accepted: true)
+    sign_out :user
+
+    sign_in @user_three
+    assert_submission_cd(@problem, @contest_four, accepted: true)
+    sign_out :user
+
+    sign_in @user_two
+    assert_submission_cd(@problem, @contest_four, accepted: false)
+  end
+
+  test "removed member still sees team submissions in the contest" do
+    TeamUserJoint.where(team: @team_one, user: @user_two).delete_all
+    sign_in @user_two
+    get raw_contest_submission_url(@contest_four, @team_submission_one)
+    assert_response :success
+  end
+
+  test "new and create without problem return 400" do
+    sign_in @user_one
+    get new_submission_url
+    assert_response :bad_request
+    sign_in @user_one
+    post submissions_url, params: {submission: {compiler_id: compilers(:c99).id, code_content_attributes: {code: "x"}}}
+    assert_response :bad_request
+  end
+
+  test "username filter escapes LIKE wildcards" do
+    assert_not_equal 0, Submission.where(user_id: @user_one.id, contest_id: nil).count
+    get submissions_url, params: {filter_username: 'user%'}
+    assert_response :success
+    assert_select "td", text: @user_one.nickname, count: 0
+    get submissions_url, params: {filter_username: @user_one.username}
+    assert_select "td", text: @user_one.nickname
+  end
+
+  test "failed submission does not consume cooldown" do
+    @problem.update_column(:code_length_limit, 3)
+    sign_in @user_one
+    params = ->(code) { {submission: {compiler_id: compilers(:c99).id, code_content_attributes: {code: code}}} }
+    assert_no_difference("Submission.count") { post problem_submissions_url(@problem), params: params.("toolongcode") }
+    assert_difference("Submission.count") { post problem_submissions_url(@problem), params: params.("ok") }
+  end
+
+  test "contest and non-contest cooldowns are separate" do
+    sign_in @user_one
+    assert_submission_cd(@problem, accepted: true)
+    assert_submission_cd(@problem, @contest_four, accepted: true)
+    assert_submission_cd(@problem, accepted: false)
+    assert_submission_cd(@problem, @contest_four, accepted: false)
+  end
+
+  test "non-contest cooldown follows settings" do
+    settings = Rails.configuration.x.settings
+    Rails.configuration.x.settings = settings.merge(submission_cd_time: 30)
+    sign_in @user_one
+    assert_submission_cd(@problem, accepted: true)
+    travel 20.seconds
+    assert_submission_cd(@problem, accepted: false)
+    travel 11.seconds
+    assert_submission_cd(@problem, accepted: true)
+  ensure
+    Rails.configuration.x.settings = settings
+  end
+
+  test "cooldowns are separate per contest" do
+    other = contests(:one)
+    other.update_columns(start_time: 1.day.ago, end_time: 1.day.from_now)
+    other.problems << @problem
+    sign_in @user_one
+    assert_submission_cd(@problem, @contest_four, accepted: true)
+    assert_submission_cd(@problem, other, accepted: true)
+  end
+
+  test "per-problem contest cooldown" do
+    other = problems(:contest_only)
+    sign_in @user_one
+    assert_submission_cd(@problem, @contest_four, accepted: true)
+    assert_submission_cd(other, @contest_four, accepted: false)
+    @contest_four.update!(cd_per_problem: true)
+    assert_submission_cd(other, @contest_four, accepted: true)
+    assert_submission_cd(@problem, @contest_four, accepted: false)
+  end
+
+  test "filter_status with nested param does not error" do
+    get submissions_url, params: {filter_status: {a: {b: "c"}}}
+    assert_response :success
+  end
+
+  private
+
+  def code_params
+    {submission: {compiler_id: compilers(:c99).id, code_content_attributes: {code: "somecode"}}}
+  end
+
+  def assert_submission_cd(problem, contest = nil, accepted:)
+    url = contest ? contest_problem_submissions_url(contest, problem) : problem_submissions_url(problem)
+    assert_difference("Submission.count", accepted ? 1 : 0) { post url, params: code_params }
+    if accepted
+      assert_equal "Submission was successfully created.", flash[:notice]
+    else
+      assert_includes flash[:alert], "CD time"
+    end
   end
 end

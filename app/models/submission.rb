@@ -27,6 +27,8 @@
 #  index_submissions_contest_compiler          (contest_id,compiler_id,id DESC)
 #  index_submissions_contest_result            (contest_id,result,id DESC)
 #  index_submissions_fetch                     (proxyjudge_type,result,priority DESC,id)
+#  index_submissions_last_submit               (contest_id,user_id,created_at)
+#  index_submissions_last_submit_problem       (contest_id,user_id,problem_id,created_at)
 #  index_submissions_on_code_content_id        (code_content_id)
 #  index_submissions_on_contest_id             (contest_id)
 #  index_submissions_on_result_and_updated_at  (result,updated_at)
@@ -61,7 +63,7 @@ class Submission < ApplicationRecord
   belongs_to :user, class_name: 'UserBase'
   belongs_to :contest, optional: true
   belongs_to :compiler
-  belongs_to :code_content
+  belongs_to :code_content, dependent: :destroy
 
   has_one :old_submission, dependent: :destroy
   has_one :submission_subtask_result, dependent: :destroy
@@ -84,7 +86,10 @@ class Submission < ApplicationRecord
 
   def allowed_for(cur_user, override_admin = nil)
     effective_admin = override_admin.nil? ? cur_user&.admin? : override_admin
-    return true if effective_admin || !contest?
+    return true if effective_admin
+    return false if problem.visible_invisible?
+    return false if problem.visible_contest? && !contest&.is_started?
+    return true unless contest?
     return false if created_at >= contest.freeze_after && cur_user&.id != user_id
     return false unless contest.is_ended? || cur_user&.id == user_id
     true

@@ -4,6 +4,7 @@ class SubmissionsController < ApplicationController
   before_action :authenticate_admin!, only: [:rejudge, :edit, :update, :destroy]
   before_action :set_submission, only: [:rejudge, :show, :show_old, :download_raw, :edit, :update, :destroy]
   before_action :set_problem_by_param, only: [:new, :create, :index]
+  before_action :require_problem, only: [:new, :create]
   before_action :check_problem_visibility
   before_action :check_code_visibility, only: [:download_raw]
   before_action :check_contest_status, only: [:new, :create]
@@ -16,7 +17,7 @@ class SubmissionsController < ApplicationController
   before_action :normalize_code, only: [:create, :update]
   before_action :set_show_attrs, only: [:show, :show_old]
   before_action :check_proxyjudge, only: [:edit, :update, :rejudge]
-  layout :set_contest_layout, only: [:show, :index, :new, :edit]
+  layout :set_contest_layout, only: [:show, :index, :new, :edit, :show_old]
 
   def rejudge
     @submission.submission_testdata_results.delete_all
@@ -65,26 +66,14 @@ class SubmissionsController < ApplicationController
   end
 
   def new
-    if params[:problem_id].blank?
-      redirect_to action:'index'
-      return
-    end
     @submission = Submission.new
     @submission.code_content = CodeContent.new
     @contest_id = params[:contest_id]
   end
 
   def create
-    cd_time = @contest ? @contest.cd_time : 15
+    cd_time = @contest ? @contest.cd_time : (Rails.configuration.x.settings.dig(:submission_cd_time) || 15)
     team = @contest&.find_registration(current_user)&.team
-
-    unless check_cd_and_update_last_submit(cd_time, current_user, team, Time.now)
-      redirect_to submissions_path, alert: 'CD time %d seconds.' % cd_time
-      return
-    end
-    current_user.update(last_compiler_id: params[:submission][:compiler_id])
-
-    raise_not_found unless @problem
 
     @submission = Submission.new(submission_params)
     @submission.user_id = current_user.id
@@ -98,8 +87,24 @@ class SubmissionsController < ApplicationController
       @submission.proxyjudge_nonce = SecureRandom.hex(32)
     end
 
+    cd_scope = {contest_id: @contest&.id}
+    cd_scope[:problem_id] = @problem.id if @contest&.cd_per_problem
+    lock_owner = team ? "team_#{team.id}" : "user_#{current_user.id}"
+    saved = Submission.with_advisory_lock("cd_#{cd_scope.values.join('_')}_#{lock_owner}") do
+      unless current_user.admin?
+        last_submit = Submission.where(**cd_scope, user_id: @contest ? @contest.team_member_ids(current_user) : current_user.id).maximum(:created_at)
+        next nil if last_submit && Time.now - last_submit < cd_time
+      end
+      @submission.save
+    end
+    if saved.nil?
+      redirect_to submissions_path, alert: 'CD time %d seconds.' % cd_time
+      return
+    end
+    current_user.update(last_compiler_id: @submission.compiler_id)
+
     respond_to do |format|
-      if @submission.save
+      if saved
         redirect_url = helpers.contest_adaptive_polymorphic_path([@submission], strip_prefix: false)
         if @problem.proxyjudge_any?
           SubmitProxyJudgeJob.perform_later(@submission, @problem)
@@ -147,21 +152,17 @@ class SubmissionsController < ApplicationController
     raise_not_found if @problem && @contest && !@contest.problems.exists?(@problem.id)
   end
 
+  def require_problem
+    head :bad_request unless @problem
+  end
+
   def set_submissions
     @submissions = Submission
     @submissions = @submissions.where(problem_id: params[:problem_id]) if params[:problem_id]
     if @contest
       @submissions = @submissions.where(contest_id: @contest.id)
       unless effective_admin?
-        user_ids = []
-        if user_signed_in?
-          user_ids = [current_user.id]
-          registration = @contest.find_registration(current_user)
-          if registration&.team
-            registered_members = @contest.contest_registrations.where(team: registration.team).select(:user_id).map(&:user_id)
-            user_ids += registered_members
-          end
-        end
+        user_ids = @contest.team_member_ids(current_user)
         @submissions = @submissions.where('submissions.created_at < ?', @contest.freeze_after) \
           .or(@submissions.where(user_id: user_ids))
         # TODO: Add an option to still hide submission after contest
@@ -183,14 +184,14 @@ class SubmissionsController < ApplicationController
     end
     @submissions = @submissions.where(problem_id: params[:filter_problem]) if params[:filter_problem].present?
     if not params[:filter_username].blank?
-      usr_clause = UserBase.select(:id).where('username LIKE ?', params[:filter_username]).to_sql
+      usr_clause = UserBase.select(:id).where('username LIKE ?', ActiveRecord::Base.sanitize_sql_like(params[:filter_username])).to_sql
       @submissions = @submissions.where("user_id IN (#{usr_clause})")
     end
     @submissions = @submissions.where(user_id: params[:filter_user_id]) if params[:filter_user_id].present?
 
     filter_status = params[:filter_status]
     filter_status = filter_status.values if filter_status.is_a?(ActionController::Parameters)
-    @submissions = @submissions.where(result: filter_status) if filter_status.present?
+    @submissions = @submissions.where(result: Array(filter_status) & @verdict.keys) if filter_status.present?
 
     filter_compiler = params[:filter_compiler]
     filter_compiler = filter_compiler.values if filter_compiler.is_a?(ActionController::Parameters)
@@ -278,32 +279,6 @@ class SubmissionsController < ApplicationController
       redirect_to problem_path(@problem), alert: 'Insufficient User Permissions.'
       return
     end
-  end
-
-  def check_cd_and_update_last_submit(cd_time, user, team, now)
-    if user.admin?
-      user.update!(last_submit_time: now)
-      return true
-    end
-
-    cd_finished = false
-    if team&.present? then
-      user_ids = team.users.pluck(:id)
-      User.transaction do
-        locked_users = User.where(id: user_ids).order(:id).lock.to_a
-        cd_finished = locked_users.all? do |u|
-          u.last_submit_time.blank? or now - u.last_submit_time >= cd_time
-        end
-        user.update!(last_submit_time: now) if cd_finished
-      end
-    else
-      user.with_lock do
-        cd_finished = (user.last_submit_time.blank? or now - user.last_submit_time >= cd_time)
-        user.update!(last_submit_time: now) if cd_finished
-      end
-    end
-
-    cd_finished
   end
 
   def user_can_view?

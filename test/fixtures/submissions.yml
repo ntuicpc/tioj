@@ -27,6 +27,8 @@
 #  index_submissions_contest_compiler          (contest_id,compiler_id,id DESC)
 #  index_submissions_contest_result            (contest_id,result,id DESC)
 #  index_submissions_fetch                     (proxyjudge_type,result,priority DESC,id)
+#  index_submissions_last_submit               (contest_id,user_id,created_at)
+#  index_submissions_last_submit_problem       (contest_id,user_id,problem_id,created_at)
 #  index_submissions_on_code_content_id        (code_content_id)
 #  index_submissions_on_contest_id             (contest_id)
 #  index_submissions_on_result_and_updated_at  (result,updated_at)
@@ -42,6 +44,7 @@
 #
 
 ac:
+  created_at: <%= 1.hour.ago %>
   problem: one
   user: userOne
   total_time: 3
@@ -54,6 +57,7 @@ ac:
   proxyjudge_type: none
 
 invisible:
+  created_at: <%= 1.hour.ago %>
   problem: invisible
   user: adminOne
   total_time: 0
@@ -66,6 +70,7 @@ invisible:
   proxyjudge_type: none
 
 team_submission_one:
+  created_at: <%= 1.hour.ago %>
   user: userOne
   problem: one
   compiler: c99
@@ -76,6 +81,7 @@ team_submission_one:
   proxyjudge_type: none
 
 team_submission_two:
+  created_at: <%= 1.hour.ago %>
   user: userTwo
   problem: one
   compiler: c99
@@ -86,6 +92,7 @@ team_submission_two:
   proxyjudge_type: none
 
 non_team_submission:
+  created_at: <%= 1.hour.ago %>
   user: userThree
   problem: one
   compiler: c99

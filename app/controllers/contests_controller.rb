@@ -2,16 +2,20 @@ class ContestsController < ApplicationController
   before_action :authenticate_user_and_running_if_single_contest!, only: [:dashboard, :dashboard_update]
   before_action :authenticate_user!, only: [:register, :register_update]
   before_action :authenticate_admin!, only: [:set_contest_task, :new, :create, :edit, :update, :destroy]
-  before_action :check_started!, only: [:dashboard]
+  before_action :check_started!, only: [:dashboard, :dashboard_update]
   before_action :set_tasks, only: [:show, :dashboard, :dashboard_update, :set_contest_task]
   before_action :calculate_ranking, only: [:dashboard, :dashboard_update]
   before_action :set_team_and_registration, only: [:register, :register_update]
   layout :set_contest_layout, only: [:show, :edit, :register, :register_update, :dashboard, :sign_in]
 
   def set_contest_task
-    redirect_to contest_path(@contest)
     alter_to = params[:alter_to].to_i
     name = Problem.visible_states.key(alter_to)
+    if name.nil?
+      redirect_to contest_path(@contest), alert: 'Invalid visibility state.'
+      return
+    end
+    redirect_to contest_path(@contest)
     flash[:notice] = "Contest tasks set to #{helpers.visible_state_desc_map[name]}."
     @tasks.map{|a| a.update(visible_state: alter_to)}
   end
@@ -44,7 +48,7 @@ class ContestsController < ApplicationController
       flash.now[:notice] = "Scoreboard is now frozen."
     end
 
-    user_team_mapping = @contest.contest_registrations.where.not(team_id: nil).map{|x| [x.user_id, x.team_id]}.to_h
+    user_team_mapping = @contest.contest_registrations.where(approved: true).where.not(team_id: nil).map{|x| [x.user_id, x.team_id]}.to_h
     @data = helpers.ranklist_data(
       c_submissions.order(:created_at),
       @contest.start_time, freeze_start, @contest.contest_type,
@@ -110,9 +114,8 @@ class ContestsController < ApplicationController
   end
 
   def create
-    params[:contest][:compiler_ids] ||= []
     @contest = Contest.new(contest_params)
-    @ban_compiler_ids = params[:contest][:compiler_ids].map{|x| x.to_i}.to_set
+    @ban_compiler_ids = ban_compiler_ids_from_params(@contest)
     respond_to do |format|
       if !tasks_valid?
         format.html { render action: 'new' }
@@ -129,8 +132,7 @@ class ContestsController < ApplicationController
 
   def update
     update_registration = @contest.require_approval?
-    params[:contest][:compiler_ids] ||= []
-    @ban_compiler_ids = params[:contest][:compiler_ids].map{|x| x.to_i}.to_set
+    @ban_compiler_ids = ban_compiler_ids_from_params(@contest)
     respond_to do |format|
       if !tasks_valid?
         format.html { render action: 'edit' }
@@ -178,30 +180,33 @@ class ContestsController < ApplicationController
       return
     end
     user_id = current_user.id
-    team_id = nil
-    if params[:team_id].present?
+    team_id = params[:team_id].presence&.to_i
+    if team_id && params[:cancel] != '1'
       if not @contest.allow_team_register? then
         flash[:alert] = 'Register as team is not allowed in this contest.'
         redirect_to @contest
         return
       end
 
-      team = Team.find(params[:team_id])
-      if not current_user or not current_user.teams.include?(team) then
-        flash[:alert] = 'Cannot (un)register as this team.'
+      if not current_user.teams.exists?(team_id) then
+        flash[:alert] = 'Cannot register as this team.'
         redirect_to @contest
         return
       end
-      team_id = team.id
     end
 
     # lock for team size check
     ContestRegistration.with_advisory_lock("#{@contest.id}") do
       if params[:cancel] == '1'
-        @contest.contest_registrations.where(user_id: user_id, team_id: team_id).destroy_all
+        destroyed = @contest.contest_registrations.where(user_id: user_id, team_id: team_id).destroy_all
         respond_to do |format|
-          format.html { redirect_to @contest, notice: 'Successfully unregistered.' }
-          format.json { head :no_content }
+          if destroyed.empty?
+            format.html { redirect_to @contest, alert: 'No matching registration to cancel.' }
+            format.json { head :unprocessable_entity }
+          else
+            format.html { redirect_to @contest, notice: 'Successfully unregistered.' }
+            format.json { head :no_content }
+          end
         end
       else
         entry = @contest.contest_registrations.new(user_id: user_id, team_id: team_id, approved: !@contest.require_approval?)
@@ -243,7 +248,7 @@ class ContestsController < ApplicationController
   end
 
   def sign_out
-    session[:single_contest].delete(@contest.id)
+    session[:single_contest]&.delete(@contest.id)
     redirect_to single_contest_path(@contest), notice: "Signed out successfully."
   end
 
@@ -297,7 +302,6 @@ class ContestsController < ApplicationController
   # Never trust parameters from the scary internet, only allow the white list through.
   def contest_params
     params.require(:contest).permit(
-      :id,
       :title,
       :description,
       :description_before_contest,
@@ -307,6 +311,7 @@ class ContestsController < ApplicationController
       :register_mode,
       :contest_type,
       :cd_time,
+      :cd_per_problem,
       :disable_discussion,
       :freeze_minutes,
       :dashboard_during_contest,
